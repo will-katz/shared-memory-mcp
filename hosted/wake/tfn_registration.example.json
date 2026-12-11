@@ -1,0 +1,34 @@
+{
+  "region": "us-east-1",
+  "registration_type": "US_TOLL_FREE_REGISTRATION",
+  "tags": [{"Key": "Name", "Value": "instinct-ibwake"}],
+  "companyInfo": {
+    "companyName": "REPLACE",
+    "businessType": "SOLE_PROPRIETOR",
+    "website": "https://REPLACE.example",
+    "address1": "REPLACE",
+    "city": "REPLACE",
+    "state": "REPLACE",
+    "zipCode": "REPLACE",
+    "isoCountryCode": "US"
+  },
+  "contactInfo": {
+    "firstName": "REPLACE",
+    "lastName": "REPLACE",
+    "supportEmail": "REPLACE@example.com",
+    "supportPhoneNumber": "+1REPLACE"
+  },
+  "messagingUseCase": {
+    "monthlyMessageVolume": "TEN_THOUSAND",
+    "useCaseCategory": "ACCOUNT_NOTIFICATIONS",
+    "useCaseDetails": "Transactional IBWAKE SMS to a single consented Instinct account phone number owned by the registrant. Messages instruct the agent to open a private project recall URL. Not marketing.",
+    "privacyPolicyUrl": "https://REPLACE.example/privacy",
+    "termsAndConditionsUrl": "https://REPLACE.example/terms",
+    "optInType": "WEB_FORM",
+    "optInDescription": "The registrant consents their own Instinct phone number as the sole destination when enabling SMS_SEND_ENABLED for IBWAKE tests. STOP ends messages."
+  },
+  "messageSamples": {
+    "messageSample1": "IBWAKE v1 1700000000 abcdef123456\nOpen https://instinct-bridge.william-katz.workers.dev/recall\nAsk: Atlas Room guests"
+  },
+  "optInImagePath": "/absolute/path/to/opt-in-mockup.png"
+}

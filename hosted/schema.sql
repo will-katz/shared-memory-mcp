@@ -1,0 +1,6 @@
+CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, context TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS requests (
+ id TEXT PRIMARY KEY, task_id INTEGER REFERENCES tasks(id), command TEXT NOT NULL,
+ answer TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS task_history ON requests(task_id, created_at);

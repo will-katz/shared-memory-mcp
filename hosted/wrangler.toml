@@ -1,0 +1,22 @@
+name = "instinct-bridge"
+main = "index.mjs"
+account_id = "a723fe274c1f6db52293116baea6e364"
+compatibility_date = "2026-12-11"
+keep_vars = true
+send_metrics = false
+
+[[d1_databases]]
+binding = "DB"
+database_name = "instinct-bridge"
+database_id = "7a267d4e-d0c2-4f22-b67c-24a7c38b234c"
+
+[ai]
+binding = "AI"
+
+[[vectorize]]
+binding = "MEMORY_INDEX"
+index_name = "shared-memory"
+
+# Stale-memory eviction (+ existing Grok drain).
+[triggers]
+crons = ["0 * * * *"]

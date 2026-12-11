@@ -1,0 +1,30 @@
+.venv/
+.baseline/
+.models/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+*.sqlite3*
+*.db*
+conversations*.json
+*.zip
+
+# AWS / Node build artifacts (may contain secrets from synth)
+**/node_modules/
+**/cdk.out/
+aws/lambda/memory/dist/
+aws/infra/cdk.context.json
+
+# Local client / IDE secrets
+.cursor/
+.codex/
+**/shared-memory.env
+**/*-hosted.env
+**/chatgpt-session.json
+**/chatgpt-plugin-url.txt
+**/YOUR-INVITE-LINK.txt
+.DS_Store
+*.log
+/tmp/

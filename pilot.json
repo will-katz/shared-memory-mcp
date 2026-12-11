@@ -1,0 +1,21 @@
+{
+  "description": "First five records are decisions or requests from this project's planning conversation (speaker attributed; some condensed). The database switch is a labeled synthetic regression case, not a user decision.",
+  "records": [
+    {"id":"recall","speaker":"user","date":"2026-12-10","source":"planning:initial-request","text":"I ask Instinct AI a question, and it thinks maybe I had asked chatgpt something similar and it has more context, it does a vector search against gpt vectors to get the context."},
+    {"id":"interface","speaker":"user","date":"2026-12-10","source":"planning:surface-selection","text":"Inside the AI websites or apps I already use; I don’t want a new chat interface."},
+    {"id":"specialist","speaker":"user","date":"2026-12-10","source":"planning:handoff-answer","text":"If another model is better, I'm fine with it running on the other model and giving it back to the one I'm using. I don't want to be switching but I want to optimize usage."},
+    {"id":"billing","speaker":"user","date":"2026-12-10","source":"planning:usage-selection","text":"Selected both existing subscriptions or local models and metered API calls within a budget."},
+    {"id":"isolation","speaker":"assistant","date":"2026-12-10","source":"planning:accepted-plan","text":"Any prototype belongs in a separate project, not the linked-list coursework workspace."},
+    {"id":"old-db","speaker":"user","date":"2026-12-01","source":"fixture:storage/1","text":"Use Postgres for the widget telemetry database."},
+    {"id":"new-db","speaker":"user","date":"2026-12-05","source":"fixture:storage/2","text":"Changed decision: use SQLite for the widget telemetry database because the pilot must run offline.","supersedes":"old-db"}
+  ],
+  "cases":[
+    {"query":"previous ChatGPT context","keyword":"ChatGPT","expect":"recall"},
+    {"query":"existing chat interface","keyword":"interface","expect":"interface"},
+    {"query":"switching to a better model","keyword":"better","expect":"specialist"},
+    {"query":"spending limit on API calls","keyword":"spending limit","expect":"billing"},
+    {"query":"prototype and coursework","keyword":"coursework","expect":"isolation"},
+    {"query":"widget telemetry database","keyword":"widget telemetry database","expect":"new-db","reject":"old-db"},
+    {"query":"wedding florist reservation","keyword":"florist","expect":null}
+  ]
+}

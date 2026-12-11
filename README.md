@@ -60,7 +60,3 @@ Details: [`aws/README.md`](aws/README.md) · [`hosted/ONBOARDING.md`](hosted/ONB
 - Full stack: CDK (VPC-isolated Aurora Serverless v2, Lambda, HTTP API, Secrets Manager, EventBridge), Bedrock embeddings, hybrid search
 - Product constraints: per-user isolation, one pasteable MCP URL, non-technical install path
 - Explicitly **not** in this repo: live tokens, invite codes, or personal memory contents
-
-## Abandoned (out of scope)
-
-Peer handoffs / `ask_codex`, SMS wake / TFN, Instinct Messages bridging. See older docs under `hosted/` if curious.

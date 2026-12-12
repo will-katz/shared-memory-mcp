@@ -4,11 +4,12 @@ Private Aurora PostgreSQL (pgvector) + API Gateway HTTP API + Lambda + Bedrock e
 
 ## Stack
 
-- **API:** API Gateway HTTP → Lambda (`save` / `search` / `evict` + `/mcp/<token>`)
+- **API:** API Gateway HTTP → Lambda (`save` / `search` / `evict` + `/mcp/<token>` + Secure Sync)
 - **DB:** Aurora PostgreSQL Serverless v2, encrypted, private subnets, **RDS Data API** (no public SQL)
-- **Vectors:** `pgvector` HNSW, Titan Text Embeddings V2 (1024-d)
-- **Retrieval:** dense ANN + lexical → RRF (k=60)
+- **Vectors:** `pgvector` HNSW, Titan Text Embeddings V2 (1024-d) for plaintext MCP notes; **`sync-embed-v1`** for encrypted sync rows (no Bedrock on `/v1/sync`)
+- **Retrieval:** dense ANN + lexical → RRF (k=60); sync hits return ciphertext for local decrypt
 - **Eviction:** hourly EventBridge → Lambda (`about:*` pins kept)
+- **Secure sync:** contract + gates in [`docs/SYNC.md`](docs/SYNC.md); pages `/sync/pair`, `/sync/upload`; tests `cd lambda/memory && npm test`
 
 ## After deploy
 

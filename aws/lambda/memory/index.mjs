@@ -1,6 +1,7 @@
 /**
  * Shared-memory API on Lambda: save / search / evict + ChatGPT path-token MCP.
- * Dense: Bedrock Titan Embed Text V2 (1024-d) + Aurora pgvector.
+ * Dense: Bedrock Titan Embed Text V2 (1024-d) + Aurora pgvector for plaintext MCP notes.
+ * Secure Universal Memory Sync: browser AES-GCM + sync-embed-v1 (no Bedrock on sync ingest).
  * Lexical + RRF (k=60). No cross-encoder.
  */
 import { createHash, randomBytes } from "node:crypto";
@@ -16,6 +17,11 @@ import {
   SecretsManagerClient,
   GetSecretValueCommand,
 } from "@aws-sdk/client-secrets-manager";
+import { createSyncService } from "./sync-core.mjs";
+import { syncEmbedV1 } from "./sync-embed.mjs";
+import { syncPairPageHtml, syncUploadPageHtml } from "./sync-page.mjs";
+import { isSyncMemoryId } from "./sync-contract.mjs";
+import { MAX_BATCH_BYTES } from "./sync-contract.mjs";
 
 const DEDUPE_DEFAULT = 0.88;
 const RRF_K = 60;
@@ -45,6 +51,68 @@ const database = () => process.env.DB_NAME || "sharedmemory";
 let schemaReady = false;
 let cachedWriteTokenHash = null;
 let cachedSignupInvite = null;
+let syncService = null;
+
+function getSyncService() {
+  if (!syncService) {
+    syncService = createSyncService({ sql, strParam, boolParam, longParam, vectorLiteral });
+  }
+  return syncService;
+}
+
+function parseCookies(header) {
+  const out = {};
+  if (!header) return out;
+  for (const part of String(header).split(";")) {
+    const idx = part.indexOf("=");
+    if (idx < 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function sessionCookieHeader(token, expiresIso) {
+  const maxAge = Math.max(0, Math.floor((Date.parse(expiresIso) - Date.now()) / 1000));
+  return `sm_sync_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+}
+
+function formatRecallRow(row, score) {
+  const encrypted = row.encrypted === true || row.encrypted === "true" || isSyncMemoryId(row.id);
+  let syncMeta = null;
+  try {
+    syncMeta =
+      typeof row.sync_meta === "string"
+        ? JSON.parse(row.sync_meta || "null")
+        : row.sync_meta || null;
+  } catch {
+    syncMeta = null;
+  }
+  if (encrypted) {
+    return {
+      id: row.id,
+      source: row.source,
+      sources: parseSources(row.sources_json, row.source),
+      text: "[encrypted]",
+      encrypted: true,
+      ciphertext: row.text,
+      iv: syncMeta?.iv || null,
+      sync_meta: syncMeta,
+      created_at: row.created_at,
+      score,
+    };
+  }
+  return {
+    id: row.id,
+    source: row.source,
+    sources: parseSources(row.sources_json, row.source),
+    text: row.text,
+    encrypted: false,
+    created_at: row.created_at,
+    score,
+  };
+}
 
 function sha(value) {
   return createHash("sha256").update(value).digest("hex");
@@ -249,6 +317,8 @@ async function ensureSchema() {
     /* index creation can race or need rows */
   }
 
+  await getSyncService().ensureSyncSchema();
+
   // Seed write client from MEMORY_TOKEN_SECRET if present and table empty for that hash.
   const tokenSecretArn = process.env.MEMORY_TOKEN_SECRET_ARN;
   if (tokenSecretArn) {
@@ -287,11 +357,14 @@ async function memoryClient(authHeader) {
 
 async function neighbors(workspace, values, topK = 3) {
   const lit = vectorLiteral(values);
+  // Similarity merge never considers encrypted sync rows (exact id replay only for those).
   const { rows } = await sql(
     `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+            COALESCE(encrypted, FALSE) AS encrypted,
             1 - (embedding <=> CAST(:emb AS vector)) AS score
      FROM memories
      WHERE workspace = :ws AND embedding IS NOT NULL
+       AND COALESCE(encrypted, FALSE) = FALSE
      ORDER BY embedding <=> CAST(:emb AS vector)
      LIMIT :k`,
     [strParam("ws", workspace), strParam("emb", lit), longParam("k", topK)],
@@ -415,9 +488,13 @@ async function handleSave(client, value) {
     return [{ id: contentId, state: "ignored", sources }, 200];
   }
 
+  if (isSyncMemoryId(contentId) || cleanSource.startsWith("sync:")) {
+    return [{ error: "Use /v1/sync for encrypted sync rows" }, 400];
+  }
+
   const values = await embed(cleanText);
   const near = await neighbors(workspace, values, 3);
-  const hit = near.find((row) => row.score >= threshold);
+  const hit = near.find((row) => row.score >= threshold && !row.encrypted);
 
   if (hit) {
     const sources = parseSources(hit.sources_json, hit.source);
@@ -474,7 +551,11 @@ async function handleSearch(client, value) {
   query = query.trim().slice(0, 1200);
   const topK = Math.min(10, Math.max(1, Math.trunc(Number(limit)) || 5));
   const workspace = client.workspace;
-  const values = await embed(query);
+
+  // Sync-enabled workspaces use sync-embed-v1 for queries (no Titan on that path).
+  const syncMeta = await getSyncService().isSyncWorkspace(workspace);
+  const syncEnabled = Boolean(syncMeta?.enabled && syncMeta?.key_fingerprint);
+  const values = syncEnabled ? syncEmbedV1(query) : await embed(query);
 
   const denseById = new Map();
   const putDense = (id, score, row) => {
@@ -492,9 +573,20 @@ async function handleSearch(client, value) {
     }
   };
 
+  const slimRow = (row) => ({
+    id: row.id,
+    source: row.source,
+    text: row.text,
+    created_at: row.created_at,
+    sources_json: row.sources_json,
+    encrypted: row.encrypted === true || row.encrypted === "true",
+    sync_meta: row.sync_meta,
+  });
+
   const lit = vectorLiteral(values);
   const { rows: denseRows } = await sql(
     `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+            COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta,
             1 - (embedding <=> CAST(:emb AS vector)) AS score
      FROM memories
      WHERE workspace = :ws AND embedding IS NOT NULL
@@ -503,20 +595,20 @@ async function handleSearch(client, value) {
     [strParam("ws", workspace), strParam("emb", lit), longParam("lim", RRF_POOL)],
   );
   for (const row of denseRows) {
-    const slim = {
-      id: row.id,
-      source: row.source,
-      text: row.text,
-      created_at: row.created_at,
-      sources_json: row.sources_json,
-    };
+    const slim = slimRow(row);
     putDense(row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
-    putLexical(row.id, lexicalBoost(query, row.source, row.text, row.sources_json), slim);
+    if (!slim.encrypted) {
+      putLexical(row.id, lexicalBoost(query, row.source, row.text, row.sources_json), slim);
+    } else {
+      // Metadata-only lexical for sync rows (source tags), never ciphertext.
+      putLexical(row.id, lexicalBoost(query, row.source, "", row.sources_json), slim);
+    }
   }
 
   // Recent rows for freshness (overlap with ANN is fine; RRF merges).
   const { rows: recent } = await sql(
     `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+            COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta,
             CASE WHEN embedding IS NULL THEN NULL
                  ELSE 1 - (embedding <=> CAST(:emb AS vector)) END AS score
      FROM memories
@@ -526,15 +618,13 @@ async function handleSearch(client, value) {
     [strParam("ws", workspace), strParam("emb", lit)],
   );
   for (const row of recent) {
-    const slim = {
-      id: row.id,
-      source: row.source,
-      text: row.text,
-      created_at: row.created_at,
-      sources_json: row.sources_json,
-    };
+    const slim = slimRow(row);
     if (row.score != null) putDense(row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
-    putLexical(row.id, lexicalBoost(query, row.source, row.text, row.sources_json), slim);
+    if (!slim.encrypted) {
+      putLexical(row.id, lexicalBoost(query, row.source, row.text, row.sources_json), slim);
+    } else {
+      putLexical(row.id, lexicalBoost(query, row.source, "", row.sources_json), slim);
+    }
   }
 
   const rare = tokens(query).filter((t) => t.length >= 4).slice(0, 5);
@@ -544,12 +634,18 @@ async function handleSearch(client, value) {
     rare.forEach((token, i) => {
       const key = `p${i}`;
       likeParams.push(strParam(key, `%${token.replace(/[%_]/g, "")}%`));
+      // Never LIKE against ciphertext bodies for encrypted rows.
       clauses.push(
-        `(lower(text) LIKE :${key} OR lower(source) LIKE :${key} OR lower(COALESCE(sources_json::text,'')) LIKE :${key})`,
+        `(
+          (COALESCE(encrypted, FALSE) = FALSE AND lower(text) LIKE :${key})
+          OR lower(source) LIKE :${key}
+          OR lower(COALESCE(sources_json::text,'')) LIKE :${key}
+        )`,
       );
     });
     const { rows } = await sql(
-      `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json
+      `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+              COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta
        FROM memories
        WHERE workspace = :ws AND (${clauses.join(" OR ")})
        ORDER BY CASE WHEN source LIKE 'about:%' THEN 0 ELSE 1 END, created_at DESC
@@ -557,7 +653,9 @@ async function handleSearch(client, value) {
       [strParam("ws", workspace), ...likeParams],
     );
     for (const row of rows) {
-      putLexical(row.id, lexicalBoost(query, row.source, row.text, row.sources_json) + 1, row);
+      const slim = slimRow(row);
+      const lexText = slim.encrypted ? "" : row.text;
+      putLexical(row.id, lexicalBoost(query, row.source, lexText, row.sources_json) + 1, slim);
     }
   }
 
@@ -567,14 +665,10 @@ async function handleSearch(client, value) {
   if (!hits.length) return [{ results: [] }, 200];
   return [
     {
-      results: hits.map(({ score, row }) => ({
-        id: row.id,
-        source: row.source,
-        sources: parseSources(row.sources_json, row.source),
-        text: row.text,
-        created_at: row.created_at,
-        score: Math.round(score * 1e6) / 1e6,
-      })),
+      results: hits.map(({ score, row }) =>
+        formatRecallRow(row, Math.round(score * 1e6) / 1e6),
+      ),
+      embed_model: syncEnabled ? "sync-embed-v1" : EMBED_MODEL,
     },
     200,
   ];
@@ -985,6 +1079,203 @@ export async function handler(event) {
     } catch (err) {
       console.error(err);
       return jsonResponse({ error: "Memory temporarily unavailable" }, 503);
+    }
+  }
+
+  // --- Secure Universal Memory Sync (pages + APIs) ---
+  if ((pathname === "/sync" || pathname === "/sync/pair") && (method === "GET" || method === "HEAD")) {
+    return {
+      statusCode: 200,
+      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+      body: syncPairPageHtml(publicOrigin(event)),
+    };
+  }
+  if (pathname === "/sync/upload" && (method === "GET" || method === "HEAD")) {
+    return {
+      statusCode: 200,
+      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+      body: syncUploadPageHtml(publicOrigin(event)),
+    };
+  }
+
+  const sync = getSyncService();
+  const host = event.requestContext?.domainName || headers.host || headers.Host || "";
+  const selfOrigin = host ? `https://${host}` : publicOrigin(event);
+  const syncOriginOk = !origin || origin === selfOrigin || origin === publicOrigin(event);
+
+  if (pathname === "/v1/sync/pair") {
+    if (method !== "POST") return jsonResponse({ error: "Use POST" }, 405);
+    if (!syncOriginOk) return jsonResponse({ error: "Origin rejected" }, 403);
+    let value;
+    try {
+      const raw =
+        event.body && event.isBase64Encoded
+          ? Buffer.from(event.body, "base64").toString("utf8")
+          : event.body || "";
+      if (raw.length > 4000) return jsonResponse({ error: "Payload too large" }, 413);
+      value = JSON.parse(raw || "{}");
+    } catch {
+      return jsonResponse({ error: "Invalid JSON" }, 400);
+    }
+    try {
+      const [payload, status, jar] = await sync.redeemPairing({
+        code: value.code,
+        keyFingerprint: value.key_fingerprint,
+        connectionId: value.connection_id,
+      });
+      if (status >= 400) return jsonResponse(payload, status);
+      return {
+        statusCode: status,
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          "Set-Cookie": sessionCookieHeader(jar.sessionToken, jar.expires),
+        },
+        body: JSON.stringify(payload),
+      };
+    } catch (err) {
+      console.error(err);
+      return jsonResponse({ error: "Pairing temporarily unavailable" }, 503);
+    }
+  }
+
+  if (
+    pathname === "/v1/sync/admin/issue" ||
+    pathname === "/v1/sync/admin/revoke" ||
+    pathname === "/v1/sync/admin/readonly-token"
+  ) {
+    if (method !== "POST") return jsonResponse({ error: "Use POST" }, 405);
+    const client = await memoryClient(auth);
+    if (!client) return jsonResponse({ error: "Unauthorized" }, 401);
+    if (!client.can_write) return jsonResponse({ error: "Write scope required" }, 403);
+    let value;
+    try {
+      const raw =
+        event.body && event.isBase64Encoded
+          ? Buffer.from(event.body, "base64").toString("utf8")
+          : event.body || "";
+      if (raw.length > 4000) return jsonResponse({ error: "Payload too large" }, 413);
+      value = JSON.parse(raw || "{}");
+    } catch {
+      return jsonResponse({ error: "Invalid JSON" }, 400);
+    }
+    try {
+      if (pathname.endsWith("/issue")) {
+        const workspace =
+          typeof value.workspace === "string" && value.workspace.trim()
+            ? value.workspace.trim().slice(0, 120)
+            : `pilot-${randomBytes(6).toString("hex")}`;
+        // Pilot isolation: operators may only issue for their workspace unless creating pilot-*
+        if (!workspace.startsWith("pilot-") && workspace !== client.workspace) {
+          return jsonResponse({ error: "Workspace not allowed" }, 403);
+        }
+        const issued = await sync.issuePairingCode({
+          workspace,
+          sourceLabel: typeof value.source_label === "string" ? value.source_label : "instinct",
+          adminWorkspace: client.workspace,
+        });
+        // Never log the code
+        return jsonResponse(issued, 200);
+      }
+      if (pathname.endsWith("/readonly-token")) {
+        const workspace = value.workspace || client.workspace;
+        if (workspace !== client.workspace && !String(workspace).startsWith("pilot-")) {
+          return jsonResponse({ error: "Workspace not allowed" }, 403);
+        }
+        const token = randomBytes(32).toString("hex");
+        await sql(
+          `INSERT INTO memory_clients(token_hash, workspace, can_write)
+           VALUES (:token_hash, :workspace, FALSE)
+           ON CONFLICT (token_hash) DO UPDATE SET workspace = EXCLUDED.workspace, can_write = FALSE`,
+          [strParam("token_hash", sha(token)), strParam("workspace", workspace)],
+        );
+        const origin = publicOrigin(event);
+        return jsonResponse(
+          {
+            ok: true,
+            workspace,
+            can_write: false,
+            mcp_url: `${origin}/mcp/${token}`,
+            note: "Read-only MCP URL for pilot reviewers. Decrypt sync hits locally with the workspace key.",
+          },
+          200,
+        );
+      }
+      const connectionId = value.connection_id;
+      const workspace = value.workspace || client.workspace;
+      if (typeof connectionId !== "string") return jsonResponse({ error: "connection_id required" }, 400);
+      if (workspace !== client.workspace && !String(workspace).startsWith("pilot-")) {
+        return jsonResponse({ error: "Workspace not allowed" }, 403);
+      }
+      const out = await sync.revokeConnection({ workspace, connectionId });
+      return jsonResponse(out, 200);
+    } catch (err) {
+      console.error(err);
+      return jsonResponse({ error: "Admin sync action failed" }, 503);
+    }
+  }
+
+  if (pathname === "/v1/sync" || pathname === "/sync") {
+    if (method === "OPTIONS") {
+      return {
+        statusCode: 204,
+        headers: {
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": syncOriginOk ? origin || selfOrigin : "",
+          "Access-Control-Allow-Methods": "POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type, Accept, X-CSRF-Token, X-Sync-Session",
+          "Access-Control-Allow-Credentials": "true",
+          Vary: "Origin",
+        },
+        body: "",
+      };
+    }
+    if (method !== "POST") return jsonResponse({ error: "Use POST" }, 405);
+    if (!syncOriginOk) return jsonResponse({ error: "Origin rejected" }, 403);
+
+    const cookies = parseCookies(headers.cookie || headers.Cookie || "");
+    const sessionToken =
+      headers["x-sync-session"] ||
+      headers["X-Sync-Session"] ||
+      cookies.sm_sync_session ||
+      "";
+    const csrfToken = headers["x-csrf-token"] || headers["X-CSRF-Token"] || "";
+    const session = await sync.loadSession(sessionToken);
+    if (!session || session.revoked || session.expired) {
+      return jsonResponse({ error: session?.revoked ? "Session revoked" : "Unauthorized" }, 401);
+    }
+    if (!sync.verifyCsrf(session, csrfToken)) {
+      return jsonResponse({ error: "CSRF rejected" }, 403);
+    }
+
+    let raw;
+    try {
+      raw =
+        event.body && event.isBase64Encoded
+          ? Buffer.from(event.body, "base64").toString("utf8")
+          : event.body || "";
+    } catch {
+      return jsonResponse({ error: "Invalid body" }, 400);
+    }
+    if (raw.length > MAX_BATCH_BYTES) return jsonResponse({ error: "Payload too large" }, 413);
+    let batch;
+    try {
+      batch = JSON.parse(raw || "{}");
+    } catch {
+      return jsonResponse({ error: "Invalid JSON" }, 400);
+    }
+    // Never log raw / batch contents
+    try {
+      const [payload, status] = await sync.handleSyncUpload({
+        session,
+        batch,
+        rawBytes: raw.length,
+        originAllowed: syncOriginOk,
+      });
+      return jsonResponse(payload, status);
+    } catch (err) {
+      console.error(err);
+      return jsonResponse({ error: "Sync temporarily unavailable" }, 503);
     }
   }
 

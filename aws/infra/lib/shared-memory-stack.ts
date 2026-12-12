@@ -127,6 +127,8 @@ export class SharedMemoryStack extends cdk.Stack {
           "MCP-Protocol-Version",
           "Mcp-Session-Id",
           "Last-Event-ID",
+          "X-CSRF-Token",
+          "X-Sync-Session",
         ],
         allowMethods: [
           apigwv2.CorsHttpMethod.GET,

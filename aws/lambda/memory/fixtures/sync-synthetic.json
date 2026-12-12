@@ -1,0 +1,39 @@
+{
+  "contract_version": "1",
+  "description": "Synthetic fixtures for Secure Universal Memory Sync pilot (no personal data)",
+  "plaintext_samples": [
+    {
+      "type": "message",
+      "conversation_id": "conv-synth-1",
+      "message_id": "msg-1",
+      "text": "Synthetic pilot fact: prefer tea over coffee on weekdays."
+    },
+    {
+      "type": "message",
+      "conversation_id": "conv-synth-1",
+      "message_id": "msg-2",
+      "text": "Short reply: ok."
+    },
+    {
+      "type": "note",
+      "note_key": "notes/pilot.md",
+      "revision": 1,
+      "message_id": "notes/pilot.md",
+      "conversation_id": "notes",
+      "text": "# Pilot note\n\nByte-identical export target for synthetic validation."
+    },
+    {
+      "type": "note",
+      "note_key": "notes/pilot.md",
+      "revision": 2,
+      "message_id": "notes/pilot.md",
+      "conversation_id": "notes",
+      "text": "# Pilot note\n\nRevised body for atomic note replace."
+    }
+  ],
+  "adversarial": {
+    "forged_origin": "https://evil.example",
+    "cleartext_batch_field": { "text": "should be rejected" },
+    "oversized_hint_bytes": 300000
+  }
+}

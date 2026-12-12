@@ -59,6 +59,16 @@ Pinned `about:*` facts via `remember` still win in lexical ranking; near-duplica
 
 `/recall` — read-only token per search.
 
+## Secure Universal Memory Sync (Instinct)
+
+Contract: [`aws/docs/SYNC.md`](../aws/docs/SYNC.md). Instinct uses upload-only browser sync with **client-side AES-GCM + `sync-embed-v1`** (no Bedrock / no plaintext passages on `/v1/sync`). Scheduling: 5 minutes active / 15 overnight, 30-minute overlap, last confirmed upload only.
+
+**Residual risks (accepted for pilot, not bugs):**
+- A stolen upload session can inject false ciphertext into that workspace until revocation/eviction.
+- Embeddings leak approximate semantics without decrypt; MCP read tokens can download ciphertext (not plaintext without the workspace key).
+- Compromised Instinct/browser before encrypt can exfiltrate plaintext; lost workspace key makes ciphertext unrecoverable.
+- Live Instinct / personal history stays blocked until synthetic + adversarial gates pass and a human signs off.
+
 ## Abandoned
 
 Handoffs inbox, Grok drain, SMS wake, phone `/message` as the shared-memory path.

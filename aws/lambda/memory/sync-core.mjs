@@ -35,8 +35,10 @@ export function syncSchemaStatements(embedDim = 1024) {
       workspace TEXT PRIMARY KEY,
       enabled BOOLEAN NOT NULL DEFAULT FALSE,
       key_fingerprint TEXT,
+      key_escrow TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )`,
+    `ALTER TABLE sync_workspaces ADD COLUMN IF NOT EXISTS key_escrow TEXT`,
     `CREATE TABLE IF NOT EXISTS sync_pairing_codes (
       code_hash TEXT PRIMARY KEY,
       workspace TEXT NOT NULL,
@@ -102,10 +104,17 @@ export function createSyncService({ sql, strParam, boolParam, longParam, vectorL
 
   async function isSyncWorkspace(workspace) {
     const { rows } = await sql(
-      "SELECT enabled, key_fingerprint FROM sync_workspaces WHERE workspace = :ws",
+      "SELECT enabled, key_fingerprint, key_escrow FROM sync_workspaces WHERE workspace = :ws",
       [strParam("ws", workspace)],
     );
     return rows[0] || null;
+  }
+
+  /** Returns base64 workspace key when MCP bridge escrow is present. Never log this. */
+  async function getEscrowedKeyB64(workspace) {
+    const meta = await isSyncWorkspace(workspace);
+    if (!meta?.enabled || !meta.key_escrow) return null;
+    return String(meta.key_escrow);
   }
 
   async function issuePairingCode({ workspace, sourceLabel = "instinct", adminWorkspace }) {
@@ -139,10 +148,24 @@ export function createSyncService({ sql, strParam, boolParam, longParam, vectorL
     };
   }
 
-  async function redeemPairing({ code, keyFingerprint, connectionId }) {
+  async function redeemPairing({ code, keyFingerprint, connectionId, keyB64 }) {
     if (typeof code !== "string" || code.length < 16) return [{ error: "Invalid code" }, 400];
     if (typeof keyFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(keyFingerprint)) {
       return [{ error: "Invalid key_fingerprint" }, 400];
+    }
+    // MCP bridge: escrow required so Cursor/ChatGPT/Claude/etc. can decrypt Instinct rows.
+    if (typeof keyB64 !== "string" || keyB64.length < 40) {
+      return [{ error: "key_b64 required for MCP-readable sync" }, 400];
+    }
+    let keyBytes;
+    try {
+      keyBytes = Buffer.from(keyB64, "base64");
+    } catch {
+      return [{ error: "Invalid key_b64" }, 400];
+    }
+    if (keyBytes.length !== 32) return [{ error: "workspace key must be 32 bytes" }, 400];
+    if (sha(keyBytes) !== keyFingerprint) {
+      return [{ error: "key_fingerprint does not match key_b64" }, 400];
     }
     const conn =
       typeof connectionId === "string" && connectionId.length >= 8
@@ -168,10 +191,17 @@ export function createSyncService({ sql, strParam, boolParam, longParam, vectorL
     if (!claimed[0]) return [{ error: "Code already used" }, 403];
 
     await sql(
-      `INSERT INTO sync_workspaces(workspace, enabled, key_fingerprint)
-       VALUES (:ws, TRUE, :fp)
-       ON CONFLICT (workspace) DO UPDATE SET enabled = TRUE, key_fingerprint = EXCLUDED.key_fingerprint`,
-      [strParam("ws", row.workspace), strParam("fp", keyFingerprint)],
+      `INSERT INTO sync_workspaces(workspace, enabled, key_fingerprint, key_escrow)
+       VALUES (:ws, TRUE, :fp, :escrow)
+       ON CONFLICT (workspace) DO UPDATE SET
+         enabled = TRUE,
+         key_fingerprint = EXCLUDED.key_fingerprint,
+         key_escrow = EXCLUDED.key_escrow`,
+      [
+        strParam("ws", row.workspace),
+        strParam("fp", keyFingerprint),
+        strParam("escrow", keyB64),
+      ],
     );
 
     const sessionToken = randomBytes(32).toString("hex");
@@ -203,7 +233,8 @@ export function createSyncService({ sql, strParam, boolParam, longParam, vectorL
         expires_at: expires,
         contract_version: CONTRACT_VERSION,
         embed_model: EMBED_MODEL,
-        note: "Store the workspace key only on client devices. Server keeps fingerprint only.",
+        mcp_bridge: true,
+        note: "Workspace key kept in browser vault and escrowed server-side so MCP clients can recall Instinct rows. At-rest ciphertext remains; server can decrypt for authorized recall.",
       },
       200,
       { sessionToken, csrfToken, expires },
@@ -491,6 +522,7 @@ export function createSyncService({ sql, strParam, boolParam, longParam, vectorL
   return {
     ensureSyncSchema,
     isSyncWorkspace,
+    getEscrowedKeyB64,
     issuePairingCode,
     redeemPairing,
     loadSession,

@@ -42,20 +42,32 @@ export function createMemoryStore() {
           workspace: p.ws,
           enabled: true,
           key_fingerprint: p.fp ?? cur.key_fingerprint ?? null,
+          key_escrow: p.escrow ?? cur.key_escrow ?? null,
         });
       } else if (!tables.sync_workspaces.has(p.ws)) {
         tables.sync_workspaces.set(p.ws, {
           workspace: p.ws,
           enabled: false,
           key_fingerprint: p.fp || null,
+          key_escrow: p.escrow || null,
         });
       }
       return { rows: [], numberOfRecordsUpdated: 1 };
     }
 
-    if (/SELECT enabled, key_fingerprint FROM sync_workspaces/i.test(q)) {
+    if (/SELECT enabled, key_fingerprint/i.test(q) && /sync_workspaces/i.test(q)) {
       const row = tables.sync_workspaces.get(p.ws);
-      return { rows: row ? [{ enabled: row.enabled, key_fingerprint: row.key_fingerprint }] : [] };
+      return {
+        rows: row
+          ? [
+              {
+                enabled: row.enabled,
+                key_fingerprint: row.key_fingerprint,
+                key_escrow: row.key_escrow || null,
+              },
+            ]
+          : [],
+      };
     }
 
     if (/INSERT INTO sync_pairing_codes/i.test(q)) {

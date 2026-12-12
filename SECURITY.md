@@ -11,9 +11,9 @@
 ## Secure Universal Memory Sync
 - Contract and residual limits: [`aws/docs/SYNC.md`](aws/docs/SYNC.md)
 - Sync path: browser AES-256-GCM + `sync-embed-v1`; **no Bedrock** on `/v1/sync` ingest
-- Server stores ciphertext + embeddings + key fingerprint only
-- Live Instinct / personal history: blocked until section-6 gates pass (see plan); pilot uses synthetic fixtures only
-- MCP `recall` returns ciphertext for sync rows; decrypt locally with [`aws/lambda/memory/mcp-decrypt.mjs`](aws/lambda/memory/mcp-decrypt.mjs)
+- At-rest sync rows are ciphertext + embeddings + key fingerprint; workspace key is **escrowed** for MCP bridge recall
+- Authorized MCP `recall` decrypts Instinct rows server-side when escrow is present (same token trust as plaintext notes)
+- Optional client-side decrypt helper: [`aws/lambda/memory/mcp-decrypt.mjs`](aws/lambda/memory/mcp-decrypt.mjs) (for ciphertext-only responses without escrow)
 
 ## Before push
 ```sh

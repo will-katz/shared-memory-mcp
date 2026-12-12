@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS sync_workspaces (
   workspace TEXT PRIMARY KEY,
   enabled BOOLEAN NOT NULL DEFAULT FALSE,
   key_fingerprint TEXT,
+  key_escrow TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

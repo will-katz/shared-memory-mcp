@@ -49,6 +49,7 @@ const secretArn = () => process.env.DB_SECRET_ARN;
 const database = () => process.env.DB_NAME || "sharedmemory";
 
 let schemaReady = false;
+let syncSchemaReady = false;
 let cachedWriteTokenHash = null;
 let cachedSignupInvite = null;
 let syncService = null;
@@ -103,12 +104,12 @@ function formatRecallRow(row, score) {
       score,
     };
   }
+  // Legacy MCP shape for plaintext rows — no new required fields.
   return {
     id: row.id,
     source: row.source,
     sources: parseSources(row.sources_json, row.source),
     text: row.text,
-    encrypted: false,
     created_at: row.created_at,
     score,
   };
@@ -317,7 +318,14 @@ async function ensureSchema() {
     /* index creation can race or need rows */
   }
 
-  await getSyncService().ensureSyncSchema();
+  // Sync schema is additive and opt-in. Never block existing MCP clients if it fails.
+  try {
+    await getSyncService().ensureSyncSchema();
+    syncSchemaReady = true;
+  } catch (err) {
+    syncSchemaReady = false;
+    console.error("sync schema deferred; MCP continues without sync", err?.message || err);
+  }
 
   // Seed write client from MEMORY_TOKEN_SECRET if present and table empty for that hash.
   const tokenSecretArn = process.env.MEMORY_TOKEN_SECRET_ARN;
@@ -357,22 +365,51 @@ async function memoryClient(authHeader) {
 
 async function neighbors(workspace, values, topK = 3) {
   const lit = vectorLiteral(values);
-  // Similarity merge never considers encrypted sync rows (exact id replay only for those).
-  const { rows } = await sql(
-    `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
-            COALESCE(encrypted, FALSE) AS encrypted,
-            1 - (embedding <=> CAST(:emb AS vector)) AS score
-     FROM memories
-     WHERE workspace = :ws AND embedding IS NOT NULL
-       AND COALESCE(encrypted, FALSE) = FALSE
-     ORDER BY embedding <=> CAST(:emb AS vector)
-     LIMIT :k`,
-    [strParam("ws", workspace), strParam("emb", lit), longParam("k", topK)],
-  );
+  // Prefer excluding encrypted sync rows from similarity merge; fall back if columns absent.
+  const params = [strParam("ws", workspace), strParam("emb", lit), longParam("k", topK)];
+  let rows;
+  if (syncSchemaReady) {
+    try {
+      ({ rows } = await sql(
+        `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+                COALESCE(encrypted, FALSE) AS encrypted,
+                1 - (embedding <=> CAST(:emb AS vector)) AS score
+         FROM memories
+         WHERE workspace = :ws AND embedding IS NOT NULL
+           AND COALESCE(encrypted, FALSE) = FALSE
+         ORDER BY embedding <=> CAST(:emb AS vector)
+         LIMIT :k`,
+        params,
+      ));
+    } catch {
+      rows = null;
+    }
+  }
+  if (!rows) {
+    ({ rows } = await sql(
+      `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+              1 - (embedding <=> CAST(:emb AS vector)) AS score
+       FROM memories
+       WHERE workspace = :ws AND embedding IS NOT NULL
+       ORDER BY embedding <=> CAST(:emb AS vector)
+       LIMIT :k`,
+      params,
+    ));
+  }
   return rows.map((r) => ({
     ...r,
     score: Math.round(Number(r.score) * 1e6) / 1e6,
   }));
+}
+
+async function workspaceUsesSync(workspace) {
+  if (!syncSchemaReady) return false;
+  try {
+    const syncMeta = await getSyncService().isSyncWorkspace(workspace);
+    return Boolean(syncMeta?.enabled && syncMeta?.key_fingerprint);
+  } catch {
+    return false;
+  }
 }
 
 async function deleteMemoryIds(workspace, ids) {
@@ -552,10 +589,10 @@ async function handleSearch(client, value) {
   const topK = Math.min(10, Math.max(1, Math.trunc(Number(limit)) || 5));
   const workspace = client.workspace;
 
-  // Sync-enabled workspaces use sync-embed-v1 for queries (no Titan on that path).
-  const syncMeta = await getSyncService().isSyncWorkspace(workspace);
-  const syncEnabled = Boolean(syncMeta?.enabled && syncMeta?.key_fingerprint);
+  // Existing MCP workspaces keep Titan embeddings until (and unless) sync is paired on.
+  const syncEnabled = await workspaceUsesSync(workspace);
   const values = syncEnabled ? syncEmbedV1(query) : await embed(query);
+  const useSyncCols = syncSchemaReady;
 
   const denseById = new Map();
   const putDense = (id, score, row) => {
@@ -584,39 +621,55 @@ async function handleSearch(client, value) {
   });
 
   const lit = vectorLiteral(values);
-  const { rows: denseRows } = await sql(
-    `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+  const denseSql = useSyncCols
+    ? `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
             COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta,
             1 - (embedding <=> CAST(:emb AS vector)) AS score
-     FROM memories
-     WHERE workspace = :ws AND embedding IS NOT NULL
-     ORDER BY embedding <=> CAST(:emb AS vector)
-     LIMIT :lim`,
-    [strParam("ws", workspace), strParam("emb", lit), longParam("lim", RRF_POOL)],
-  );
+       FROM memories
+       WHERE workspace = :ws AND embedding IS NOT NULL
+       ORDER BY embedding <=> CAST(:emb AS vector)
+       LIMIT :lim`
+    : `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+            1 - (embedding <=> CAST(:emb AS vector)) AS score
+       FROM memories
+       WHERE workspace = :ws AND embedding IS NOT NULL
+       ORDER BY embedding <=> CAST(:emb AS vector)
+       LIMIT :lim`;
+  const { rows: denseRows } = await sql(denseSql, [
+    strParam("ws", workspace),
+    strParam("emb", lit),
+    longParam("lim", RRF_POOL),
+  ]);
   for (const row of denseRows) {
     const slim = slimRow(row);
     putDense(row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
     if (!slim.encrypted) {
       putLexical(row.id, lexicalBoost(query, row.source, row.text, row.sources_json), slim);
     } else {
-      // Metadata-only lexical for sync rows (source tags), never ciphertext.
       putLexical(row.id, lexicalBoost(query, row.source, "", row.sources_json), slim);
     }
   }
 
-  // Recent rows for freshness (overlap with ANN is fine; RRF merges).
-  const { rows: recent } = await sql(
-    `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+  const recentSql = useSyncCols
+    ? `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
             COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta,
             CASE WHEN embedding IS NULL THEN NULL
                  ELSE 1 - (embedding <=> CAST(:emb AS vector)) END AS score
-     FROM memories
-     WHERE workspace = :ws
-     ORDER BY created_at DESC
-     LIMIT 200`,
-    [strParam("ws", workspace), strParam("emb", lit)],
-  );
+       FROM memories
+       WHERE workspace = :ws
+       ORDER BY created_at DESC
+       LIMIT 200`
+    : `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+            CASE WHEN embedding IS NULL THEN NULL
+                 ELSE 1 - (embedding <=> CAST(:emb AS vector)) END AS score
+       FROM memories
+       WHERE workspace = :ws
+       ORDER BY created_at DESC
+       LIMIT 200`;
+  const { rows: recent } = await sql(recentSql, [
+    strParam("ws", workspace),
+    strParam("emb", lit),
+  ]);
   for (const row of recent) {
     const slim = slimRow(row);
     if (row.score != null) putDense(row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
@@ -634,24 +687,33 @@ async function handleSearch(client, value) {
     rare.forEach((token, i) => {
       const key = `p${i}`;
       likeParams.push(strParam(key, `%${token.replace(/[%_]/g, "")}%`));
-      // Never LIKE against ciphertext bodies for encrypted rows.
-      clauses.push(
-        `(
-          (COALESCE(encrypted, FALSE) = FALSE AND lower(text) LIKE :${key})
-          OR lower(source) LIKE :${key}
-          OR lower(COALESCE(sources_json::text,'')) LIKE :${key}
-        )`,
-      );
+      if (useSyncCols) {
+        clauses.push(
+          `(
+            (COALESCE(encrypted, FALSE) = FALSE AND lower(text) LIKE :${key})
+            OR lower(source) LIKE :${key}
+            OR lower(COALESCE(sources_json::text,'')) LIKE :${key}
+          )`,
+        );
+      } else {
+        clauses.push(
+          `(lower(text) LIKE :${key} OR lower(source) LIKE :${key} OR lower(COALESCE(sources_json::text,'')) LIKE :${key})`,
+        );
+      }
     });
-    const { rows } = await sql(
-      `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
-              COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta
-       FROM memories
-       WHERE workspace = :ws AND (${clauses.join(" OR ")})
-       ORDER BY CASE WHEN source LIKE 'about:%' THEN 0 ELSE 1 END, created_at DESC
-       LIMIT 30`,
-      [strParam("ws", workspace), ...likeParams],
-    );
+    const rareSelect = useSyncCols
+      ? `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+                COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta
+         FROM memories
+         WHERE workspace = :ws AND (${clauses.join(" OR ")})
+         ORDER BY CASE WHEN source LIKE 'about:%' THEN 0 ELSE 1 END, created_at DESC
+         LIMIT 30`
+      : `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json
+         FROM memories
+         WHERE workspace = :ws AND (${clauses.join(" OR ")})
+         ORDER BY CASE WHEN source LIKE 'about:%' THEN 0 ELSE 1 END, created_at DESC
+         LIMIT 30`;
+    const { rows } = await sql(rareSelect, [strParam("ws", workspace), ...likeParams]);
     for (const row of rows) {
       const slim = slimRow(row);
       const lexText = slim.encrypted ? "" : row.text;
@@ -663,15 +725,12 @@ async function handleSearch(client, value) {
   const lexicalRanked = rankByScore([...lexicalById.values()]).slice(0, RRF_POOL);
   const hits = rrfFuse([denseRanked, lexicalRanked]).slice(0, topK);
   if (!hits.length) return [{ results: [] }, 200];
-  return [
-    {
-      results: hits.map(({ score, row }) =>
-        formatRecallRow(row, Math.round(score * 1e6) / 1e6),
-      ),
-      embed_model: syncEnabled ? "sync-embed-v1" : EMBED_MODEL,
-    },
-    200,
-  ];
+  const payload = {
+    results: hits.map(({ score, row }) => formatRecallRow(row, Math.round(score * 1e6) / 1e6)),
+  };
+  // Only annotate embed_model when sync path is active; keep legacy payload otherwise.
+  if (syncEnabled) payload.embed_model = "sync-embed-v1";
+  return [payload, 200];
 }
 
 async function handleEvict(client, value) {

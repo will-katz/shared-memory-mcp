@@ -2,6 +2,8 @@
 
 Instinct (and similar) push **ciphertext + client embeddings** through a browser upload page. The server never receives plaintext passages on the sync path and does **not** call Bedrock Titan for sync ingest.
 
+**Existing MCP clients are unchanged.** Same `/mcp/<token>` URLs, Titan `remember`/`recall` for plaintext workspaces, and the pre-sync result shape. Sync is default-off and only activates after an explicit pairing for that workspace. A sync-schema migrate failure is logged and deferred — it must not take down MCP.
+
 Live Instinct / personal history is **blocked** until every gate in § Security pilot gates passes on synthetic data.
 
 ## Envelope

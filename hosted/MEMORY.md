@@ -63,6 +63,8 @@ Pinned `about:*` facts via `remember` still win in lexical ranking; near-duplica
 
 Contract: [`aws/docs/SYNC.md`](../aws/docs/SYNC.md). Instinct uses upload-only browser sync with **client-side AES-GCM + `sync-embed-v1`** (no Bedrock / no plaintext passages on `/v1/sync`). Scheduling: 5 minutes active / 15 overnight, 30-minute overlap, last confirmed upload only.
 
+**Compatibility:** Current MCP users keep the same token URL and plaintext Titan recall/remember behavior. Sync does not replace or revoke existing clients; it is opt-in per workspace after pairing.
+
 **Residual risks (accepted for pilot, not bugs):**
 - A stolen upload session can inject false ciphertext into that workspace until revocation/eviction.
 - Embeddings leak approximate semantics without decrypt; MCP read tokens can download ciphertext (not plaintext without the workspace key).

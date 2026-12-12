@@ -75,6 +75,7 @@ UTF-8 JSON array of chunks sorted by `id`, each object with keys in alphabetical
 - MCP read token + escrowed workspace: authorized `recall` returns decrypted Instinct text (same trust boundary as plaintext MCP notes).
 - Stolen upload session can inject false ciphertext until revocation/eviction (also noted in `hosted/MEMORY.md`).
 - Instinct freshness still depends on the browser standing schedule (no auto-capture extension yet).
+- Redaction is pattern-based (MCP URLs, Bearer tokens, pairing codes, keys, vault links). Novel secret shapes can still slip through — prefer omitting them in the change set.
 
 ## Security pilot gates (must pass before live Instinct)
 
@@ -98,7 +99,8 @@ Also covered in `aws/lambda/memory/test/sync.test.mjs`: short/long messages, not
 1. Check message IDs + note hashes every 5 minutes (15 overnight).
 2. If no changes and no pending retry, do not open the browser.
 3. Otherwise open the sync upload page, attach the JSONL change set, confirm receipt metadata.
-4. Keep checkpoints outside monitored notes; never store the MCP URL.
+4. Omit secrets when building the change set (MCP URLs, Bearer tokens, pairing codes, workspace keys, vault links). The upload page also redacts those patterns before encrypt/embed — **do not pause the standing schedule** just because a chat mentioned a secret; upload the rest.
+5. Keep checkpoints outside monitored notes; never store the MCP URL.
 
 ## Operator API (pilot)
 

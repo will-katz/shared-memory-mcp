@@ -65,7 +65,7 @@ Contract: [`aws/docs/SYNC.md`](../aws/docs/SYNC.md). Instinct uses upload-only b
 
 **Compatibility:** Current MCP users keep the same token URL and plaintext Titan recall/remember behavior. Sync does not replace or revoke existing clients; it is opt-in per workspace after pairing.
 
-**Status:** live on `handoffs` after pairing with MCP bridge escrow. Instinct still uses the browser standing schedule (5 / 15 / 30-minute overlap); there is no auto-capture extension yet.
+**Status:** live on `handoffs` after pairing with MCP bridge escrow. Instinct still uses the browser standing schedule (5 / 15 / 30-minute overlap); there is no auto-capture extension yet. The upload page redacts MCP URLs, Bearer tokens, pairing codes, workspace keys, and vault links before encrypt so chats that mention secrets can still sync.
 
 **Residual risks (accepted, not bugs):**
 - A stolen upload session can inject false ciphertext into that workspace until revocation/eviction.

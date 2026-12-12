@@ -29,6 +29,13 @@ import {
 } from "../sync-crypto.mjs";
 import { createSyncService } from "../sync-core.mjs";
 import { decryptRecallHit, decryptRecallResults } from "../mcp-decrypt.mjs";
+import {
+  REDACTED,
+  buildRedactClientJs,
+  isUsefulSyncText,
+  redactSensitiveSyncText,
+} from "../sync-redact.mjs";
+import { syncUploadPageHtml } from "../sync-page.mjs";
 import { createMemoryStore } from "./memory-store.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -593,6 +600,43 @@ describe("section 4 synthetic coverage", () => {
   });
 });
 
+describe("sensitive redaction", () => {
+  it("strips MCP URLs, Bearer tokens, pairing codes, keys, and vault links", () => {
+    const raw = [
+      "Meet Monday. MCP https://fy8kt94j92.execute-api.us-east-1.amazonaws.com/mcp/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+      "Authorization: Bearer abcdef0123456789abcdef0123456789",
+      "pairing code: AbCdEfGhIjKlMnOpQrStUvWx",
+      "sm_sync_workspace_key_b64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "vault https://vault.bitwarden.com/#/send/abc123",
+      "Keep the steak order.",
+    ].join("\n");
+    const { text, count } = redactSensitiveSyncText(raw);
+    assert.ok(count >= 5);
+    assert.equal(text.includes("/mcp/abcdef"), false);
+    assert.equal(text.includes("Bearer abcdef"), false);
+    assert.equal(text.includes("AbCdEfGhIjKlMnOpQrStUvWx"), false);
+    assert.equal(text.includes("sm_sync_workspace_key_b64=AAAA"), false);
+    assert.equal(text.includes("vault.bitwarden.com"), false);
+    assert.match(text, /Keep the steak order/);
+    assert.match(text, new RegExp(REDACTED));
+    assert.equal(isUsefulSyncText(text), true);
+  });
+
+  it("drops chunks that are only secrets after redaction", () => {
+    const { text } = redactSensitiveSyncText(
+      "Bearer abcdef0123456789abcdef0123456789",
+    );
+    assert.equal(isUsefulSyncText(text), false);
+  });
+
+  it("inlines the same redaction into the upload page", () => {
+    const html = syncUploadPageHtml("https://example.test");
+    assert.match(html, /redactSensitiveSyncText/);
+    assert.match(html, /do <strong>not<\/strong> pause the whole standing schedule/);
+    assert.match(buildRedactClientJs(), /SENSITIVE_PATTERNS/);
+  });
+});
+
 describe("pilot gate checklist", () => {
   it("documents residual limits, live status, and escrow residual", () => {
     const doc = readFileSync(join(__dirname, "../../../docs/SYNC.md"), "utf8");
@@ -600,6 +644,7 @@ describe("pilot gate checklist", () => {
     assert.match(doc, /Security pilot gates/);
     assert.match(doc, /\*\*Status:\*\* live/);
     assert.match(doc, /escrowed workspace/);
+    assert.match(doc, /do not pause the standing schedule/i);
     assert.match(doc, /AES-256-GCM/);
     assert.match(doc, /sync-embed-v1/);
     assert.match(doc, /does \*\*not\*\* call Bedrock Titan for sync ingest/);
@@ -610,5 +655,6 @@ describe("pilot gate checklist", () => {
     assert.match(memoryDoc, /Residual risks/);
     assert.match(memoryDoc, /stolen upload session/i);
     assert.match(memoryDoc, /live on `handoffs`/i);
+    assert.match(memoryDoc, /redacts MCP URLs/i);
   });
 });

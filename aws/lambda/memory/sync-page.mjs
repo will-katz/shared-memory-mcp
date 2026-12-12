@@ -1,7 +1,10 @@
 /**
  * Browser pages: pairing + encrypted upload for Secure Universal Memory Sync.
  * All crypto/embed runs in the browser; server receives ciphertext only.
+ * Sensitive material is redacted before embed/encrypt (see sync-redact.mjs).
  */
+
+import { buildRedactClientJs } from "./sync-redact.mjs";
 
 function esc(value) {
   return String(value ?? "")
@@ -157,6 +160,7 @@ function sessionSet(k, v) {
   localStorage.setItem(k, v);
   try { sessionStorage.removeItem(k); } catch (_) {}
 }
+${buildRedactClientJs()}
 `;
 
 export function syncPairPageHtml(origin) {
@@ -263,7 +267,7 @@ export function syncUploadPageHtml(origin) {
 <body>
 <main>
   <h1>Encrypted memory upload</h1>
-  <p class="lead">Paste a JSONL change set (or a JSON array of message/note objects). This page embeds and encrypts locally, then posts ciphertext only. Confirm the metadata receipt before advancing your cutoff.</p>
+  <p class="lead">Paste a JSONL change set (or a JSON array of message/note objects). This page redacts common secrets, then embeds and encrypts locally, and posts ciphertext only. Confirm the metadata receipt before advancing your cutoff.</p>
 
   <div class="panel">
     <label for="jsonl">Change set (JSONL or JSON array)</label>
@@ -285,6 +289,7 @@ export function syncUploadPageHtml(origin) {
       <li>Every <strong>5 minutes</strong> while active (15 overnight), compare message IDs and note content hashes to the last confirmed cutoff.</li>
       <li>If nothing changed and no pending retry, do not open this page.</li>
       <li>Otherwise open this page once, upload the overlapping 30-minute window, and only advance the local cutoff after a committed receipt.</li>
+      <li>Omit secrets from the change set when possible (MCP URLs, Bearer tokens, pairing codes, workspace keys, vault links). This page also redacts those patterns before encrypt — do <strong>not</strong> pause the whole standing schedule because a chat mentioned a secret.</li>
       <li>Keep checkpoints outside monitored notes. Never store an MCP URL or Bearer token.</li>
       <li>Run a single sync flier at a time.</li>
     </ol>
@@ -307,13 +312,20 @@ async function buildChunks(items, connectionId) {
   const key = loadKey();
   if (!key) throw new Error("No workspace key — pair this browser first");
   const chunks = [];
-  let messages = 0, notes = 0;
+  let messages = 0, notes = 0, redacted = 0, skipped = 0;
   for (const item of items) {
     if (item.text || item.passage || item.plaintext) {
       // allowed locally only; stripped before upload
     }
-    const plaintext = String(item.text || item.passage || item.body || "");
-    if (!plaintext) continue;
+    const raw = String(item.text || item.passage || item.body || "");
+    if (!raw) continue;
+    const scrubbed = redactSensitiveSyncText(raw);
+    if (scrubbed.count) redacted += scrubbed.count;
+    const plaintext = scrubbed.text;
+    if (!isUsefulSyncText(plaintext)) {
+      skipped += 1;
+      continue;
+    }
     const type = item.type || (item.note_key ? "note" : "message");
     if (type === "note") notes += 1; else messages += 1;
     const conversation_id = String(item.conversation_id || item.note_key || "default");
@@ -331,7 +343,7 @@ async function buildChunks(items, connectionId) {
       created_at: item.created_at || new Date().toISOString(),
     });
   }
-  return { chunks, messages, notes };
+  return { chunks, messages, notes, redacted, skipped };
 }
 
 document.getElementById("upload").onclick = async () => {
@@ -344,8 +356,14 @@ document.getElementById("upload").onclick = async () => {
     const connectionId = sessionGet("sm_sync_connection");
     if (!session || !csrf || !connectionId) throw new Error("Missing session — open /sync/pair first");
     const items = parseInput(document.getElementById("jsonl").value);
-    const { chunks, messages, notes } = await buildChunks(items, connectionId);
-    if (!chunks.length) throw new Error("No chunks to upload");
+    const { chunks, messages, notes, redacted, skipped } = await buildChunks(items, connectionId);
+    if (!chunks.length) {
+      throw new Error(
+        skipped
+          ? "No chunks left after redacting sensitive material (" + skipped + " skipped)"
+          : "No chunks to upload",
+      );
+    }
     const digest = await digestChunks(chunks);
     const cutoff = document.getElementById("cutoff").value.trim() || new Date().toISOString();
     const batch = {
@@ -357,7 +375,10 @@ document.getElementById("upload").onclick = async () => {
       expected_counts: { messages, notes, chunks: chunks.length },
       chunks,
     };
-    status.textContent = "Uploading " + chunks.length + " encrypted chunk(s)…";
+    const scrubNote = redacted || skipped
+      ? " (redacted " + redacted + " secret(s), skipped " + skipped + ")"
+      : "";
+    status.textContent = "Uploading " + chunks.length + " encrypted chunk(s)…" + scrubNote;
     const res = await fetch(origin + "/v1/sync", {
       method: "POST",
       credentials: "include",

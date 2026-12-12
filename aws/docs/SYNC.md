@@ -2,7 +2,7 @@
 
 Instinct (and similar) push **ciphertext + client embeddings** through a browser upload page. The server never receives plaintext passages on the sync path and does **not** call Bedrock Titan for sync ingest.
 
-**Existing MCP clients keep the same `/mcp/<token>` URLs.** After Instinct is paired onto the **same** workspace with MCP bridge escrow, `recall` returns decrypted Instinct rows alongside plaintext MCP notes (hybrid Titan + `sync-embed-v1` search). Sync is default-off until pairing. A sync-schema migrate failure is logged and deferred — it must not take down MCP.
+**Existing MCP clients keep the same `/mcp/<token>` URLs.** After Instinct is paired onto the **same** workspace with MCP bridge escrow, `recall` returns decrypted Instinct rows alongside plaintext MCP notes (hybrid Titan + `sync-embed-v1` search). ANN queries are **split by row type** (Titan only on plaintext, sync-embed only on encrypted) so the two vector spaces never compete. Sync is default-off until pairing. A sync-schema migrate failure is logged and deferred — it must not take down MCP.
 
 **MCP bridge residual:** the workspace key is escrowed server-side so ChatGPT/Claude/Cursor/Gemini/etc. can read Instinct ciphertext. At-rest rows stay encrypted; authorized recall can decrypt.
 

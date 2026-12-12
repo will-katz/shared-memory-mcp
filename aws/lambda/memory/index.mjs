@@ -614,11 +614,13 @@ async function handleSearch(client, value) {
   const titanValues = await embed(query);
   const syncValues = syncEnabled ? syncEmbedV1(query) : null;
 
-  const denseById = new Map();
-  const putDense = (id, score, row) => {
-    const prev = denseById.get(id);
+  // Separate dense maps so Titan cosine scores cannot crowd sync-embed hits out of RRF_POOL.
+  const titanDenseById = new Map();
+  const syncDenseById = new Map();
+  const putIn = (map, id, score, row) => {
+    const prev = map.get(id);
     if (!prev || score > prev.score || (score === prev.score && id < prev.id)) {
-      denseById.set(id, { id, score, row });
+      map.set(id, { id, score, row });
     }
   };
   const lexicalById = new Map();
@@ -640,10 +642,10 @@ async function handleSearch(client, value) {
     sync_meta: row.sync_meta,
   });
 
-  const ingestDenseRows = (rows) => {
+  const ingestDenseRows = (rows, into) => {
     for (const row of rows) {
       const slim = slimRow(row);
-      putDense(row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
+      putIn(into, row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
       if (!slim.encrypted) {
         putLexical(row.id, lexicalBoost(query, row.source, row.text, row.sources_json), slim);
       } else {
@@ -652,12 +654,14 @@ async function handleSearch(client, value) {
     }
   };
 
-  const denseSql = useSyncCols
+  // CRITICAL: Titan and sync-embed-v1 live in different vector spaces. Never ANN-rank them together.
+  const titanDenseSql = useSyncCols
     ? `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
             COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta,
             1 - (embedding <=> CAST(:emb AS vector)) AS score
        FROM memories
        WHERE workspace = :ws AND embedding IS NOT NULL
+         AND COALESCE(encrypted, FALSE) = FALSE
        ORDER BY embedding <=> CAST(:emb AS vector)
        LIMIT :lim`
     : `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
@@ -667,51 +671,83 @@ async function handleSearch(client, value) {
        ORDER BY embedding <=> CAST(:emb AS vector)
        LIMIT :lim`;
 
-  const { rows: titanDense } = await sql(denseSql, [
+  const { rows: titanDense } = await sql(titanDenseSql, [
     strParam("ws", workspace),
     strParam("emb", vectorLiteral(titanValues)),
     longParam("lim", RRF_POOL),
   ]);
-  ingestDenseRows(titanDense);
+  ingestDenseRows(titanDense, titanDenseById);
 
-  if (syncValues) {
-    const { rows: syncDense } = await sql(denseSql, [
-      strParam("ws", workspace),
-      strParam("emb", vectorLiteral(syncValues)),
-      longParam("lim", RRF_POOL),
-    ]);
-    ingestDenseRows(syncDense);
+  if (syncValues && useSyncCols) {
+    const { rows: syncDense } = await sql(
+      `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+              COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta,
+              1 - (embedding <=> CAST(:emb AS vector)) AS score
+       FROM memories
+       WHERE workspace = :ws AND embedding IS NOT NULL
+         AND COALESCE(encrypted, FALSE) = TRUE
+       ORDER BY embedding <=> CAST(:emb AS vector)
+       LIMIT :lim`,
+      [
+        strParam("ws", workspace),
+        strParam("emb", vectorLiteral(syncValues)),
+        longParam("lim", RRF_POOL),
+      ],
+    );
+    ingestDenseRows(syncDense, syncDenseById);
   }
 
-  const recentSql = useSyncCols
-    ? `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
-            COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta,
-            CASE WHEN embedding IS NULL THEN NULL
-                 ELSE 1 - (embedding <=> CAST(:emb AS vector)) END AS score
+  // Recent plaintext scored with Titan; recent encrypted scored with sync-embed.
+  if (useSyncCols) {
+    const { rows: recentPlain } = await sql(
+      `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+              COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta,
+              CASE WHEN embedding IS NULL THEN NULL
+                   ELSE 1 - (embedding <=> CAST(:emb AS vector)) END AS score
        FROM memories
-       WHERE workspace = :ws
+       WHERE workspace = :ws AND COALESCE(encrypted, FALSE) = FALSE
        ORDER BY created_at DESC
-       LIMIT 200`
-    : `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
-            CASE WHEN embedding IS NULL THEN NULL
-                 ELSE 1 - (embedding <=> CAST(:emb AS vector)) END AS score
-       FROM memories
-       WHERE workspace = :ws
-       ORDER BY created_at DESC
-       LIMIT 200`;
-  // Score recent rows with the embed that matches each row type when possible.
-  const recentEmb = syncValues ? vectorLiteral(syncValues) : vectorLiteral(titanValues);
-  const { rows: recent } = await sql(recentSql, [
-    strParam("ws", workspace),
-    strParam("emb", recentEmb),
-  ]);
-  for (const row of recent) {
-    const slim = slimRow(row);
-    if (row.score != null) putDense(row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
-    if (!slim.encrypted) {
+       LIMIT 200`,
+      [strParam("ws", workspace), strParam("emb", vectorLiteral(titanValues))],
+    );
+    for (const row of recentPlain) {
+      const slim = slimRow(row);
+      if (row.score != null) putIn(titanDenseById, row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
       putLexical(row.id, lexicalBoost(query, row.source, row.text, row.sources_json), slim);
-    } else {
-      putLexical(row.id, lexicalBoost(query, row.source, "", row.sources_json), slim);
+    }
+    if (syncValues) {
+      const { rows: recentEnc } = await sql(
+        `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+                COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta,
+                CASE WHEN embedding IS NULL THEN NULL
+                     ELSE 1 - (embedding <=> CAST(:emb AS vector)) END AS score
+         FROM memories
+         WHERE workspace = :ws AND COALESCE(encrypted, FALSE) = TRUE
+         ORDER BY created_at DESC
+         LIMIT 200`,
+        [strParam("ws", workspace), strParam("emb", vectorLiteral(syncValues))],
+      );
+      for (const row of recentEnc) {
+        const slim = slimRow(row);
+        if (row.score != null) putIn(syncDenseById, row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
+        putLexical(row.id, lexicalBoost(query, row.source, "", row.sources_json), slim);
+      }
+    }
+  } else {
+    const { rows: recent } = await sql(
+      `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
+              CASE WHEN embedding IS NULL THEN NULL
+                   ELSE 1 - (embedding <=> CAST(:emb AS vector)) END AS score
+       FROM memories
+       WHERE workspace = :ws
+       ORDER BY created_at DESC
+       LIMIT 200`,
+      [strParam("ws", workspace), strParam("emb", vectorLiteral(titanValues))],
+    );
+    for (const row of recent) {
+      const slim = slimRow(row);
+      if (row.score != null) putIn(titanDenseById, row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
+      putLexical(row.id, lexicalBoost(query, row.source, row.text, row.sources_json), slim);
     }
   }
 
@@ -756,9 +792,12 @@ async function handleSearch(client, value) {
     }
   }
 
-  const denseRanked = rankByScore([...denseById.values()]).slice(0, RRF_POOL);
+  const titanRanked = rankByScore([...titanDenseById.values()]).slice(0, RRF_POOL);
+  const syncRanked = rankByScore([...syncDenseById.values()]).slice(0, RRF_POOL);
   const lexicalRanked = rankByScore([...lexicalById.values()]).slice(0, RRF_POOL);
-  const hits = rrfFuse([denseRanked, lexicalRanked]).slice(0, topK);
+  const hits = rrfFuse(
+    syncRanked.length ? [titanRanked, syncRanked, lexicalRanked] : [titanRanked, lexicalRanked],
+  ).slice(0, topK);
   if (!hits.length) return [{ results: [] }, 200];
   let escrowKeyB64 = null;
   if (syncEnabled) {

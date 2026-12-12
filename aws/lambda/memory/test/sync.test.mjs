@@ -152,8 +152,10 @@ describe("security gates (in-memory)", () => {
     const [payload, status, jar] = await sync.redeemPairing({
       code: issued.code,
       keyFingerprint: keyFingerprint(key),
+      keyB64: keyToBase64(key),
     });
     assert.equal(status, 200);
+    assert.equal(payload.mcp_bridge, true);
     const session = await sync.loadSession(jar.sessionToken);
     assert.ok(session && !session.revoked);
     return { store, sync, key, session, jar, payload };
@@ -167,11 +169,13 @@ describe("security gates (in-memory)", () => {
     const first = await sync.redeemPairing({
       code: issued.code,
       keyFingerprint: keyFingerprint(key),
+      keyB64: keyToBase64(key),
     });
     assert.equal(first[1], 200);
     const second = await sync.redeemPairing({
       code: issued.code,
       keyFingerprint: keyFingerprint(key),
+      keyB64: keyToBase64(key),
     });
     assert.equal(second[1], 403);
     assert.match(second[0].error, /already used/i);
@@ -183,6 +187,7 @@ describe("security gates (in-memory)", () => {
     const expired = await sync.redeemPairing({
       code: issued2.code,
       keyFingerprint: keyFingerprint(key),
+      keyB64: keyToBase64(key),
     });
     assert.equal(expired[1], 403);
   });
@@ -418,6 +423,7 @@ describe("section 4 synthetic coverage", () => {
     const [payload, status, jar] = await sync.redeemPairing({
       code: issued.code,
       keyFingerprint: keyFingerprint(key),
+      keyB64: keyToBase64(key),
     });
     assert.equal(status, 200);
     const session = await sync.loadSession(jar.sessionToken);

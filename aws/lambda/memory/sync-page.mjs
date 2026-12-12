@@ -106,6 +106,22 @@ async function encryptAesGcm(plaintext, rawKey) {
   const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(plaintext));
   return { iv: b64(iv), ciphertext: b64(ct) };
 }
+async function decryptAesGcm(ciphertextB64, ivB64, rawKey) {
+  const key = await importAesKey(rawKey);
+  const pt = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: fromB64(ivB64) },
+    key,
+    fromB64(ciphertextB64),
+  );
+  return new TextDecoder().decode(pt);
+}
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
 function canonicalChunk(chunk) {
   const keys = Object.keys(chunk).sort();
   const out = {};
@@ -161,7 +177,8 @@ export function syncPairPageHtml(origin) {
     <input id="code" autocomplete="off" spellcheck="false" placeholder="Paste operator pairing code"/>
     <div class="row">
       <button type="button" id="pair">Pair this browser</button>
-      <a class="fine" href="${esc(origin)}/sync/upload">Go to upload →</a>
+      <a class="fine" href="${esc(origin)}/sync/upload">Upload →</a>
+      <a class="fine" href="${esc(origin)}/sync/recall">Recall →</a>
     </div>
     <p class="fine" id="status"></p>
     <div id="keybox" hidden>
@@ -196,7 +213,12 @@ document.getElementById("pair").onclick = async () => {
       method: "POST",
       headers: { "Content-Type": "application/json", "Accept": "application/json" },
       credentials: "include",
-      body: JSON.stringify({ code: document.getElementById("code").value.trim(), key_fingerprint: fp }),
+      body: JSON.stringify({
+        code: document.getElementById("code").value.trim(),
+        key_fingerprint: fp,
+        // Escrow enables MCP clients (Cursor/ChatGPT/Claude/Gemini/…) to recall Instinct rows.
+        key_b64: b64(key),
+      }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
@@ -251,6 +273,7 @@ export function syncUploadPageHtml(origin) {
     <div class="row">
       <button type="button" id="upload">Encrypt &amp; upload</button>
       <a class="fine" href="${esc(origin)}/sync/pair">Re-pair</a>
+      <a class="fine" href="${esc(origin)}/sync/recall">Recall →</a>
     </div>
     <p class="fine" id="status"></p>
     <div id="receipt" class="mono" hidden></div>
@@ -351,6 +374,113 @@ document.getElementById("upload").onclick = async () => {
     receiptEl.hidden = false;
     receiptEl.textContent = JSON.stringify(data, null, 2);
     status.textContent = "Receipt " + data.state + " · last_confirmed_upload " + data.last_confirmed_upload;
+    status.className = "fine ok";
+  } catch (e) {
+    status.textContent = e.message || String(e);
+    status.className = "fine err";
+  }
+};
+</script>
+</body>
+</html>`;
+}
+
+export function syncRecallPageHtml(origin) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Secure sync — recall</title>
+<style>${PAGE_CSS}
+  .hit { border-top:1px solid var(--line); padding:.85rem 0; }
+  .hit:first-child { border-top:0; padding-top:0; }
+  .meta { font-size:.82rem; color:var(--muted); margin:.35rem 0 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Encrypted memory recall</h1>
+  <p class="lead">Same browser pattern as upload: search the paired workspace, get ciphertext from the server, decrypt locally with the workspace key. No MCP token.</p>
+
+  <div class="panel">
+    <label for="query">Search shared memory</label>
+    <input id="query" maxlength="1200" placeholder="What should I recall?"/>
+    <div class="row">
+      <button type="button" id="go">Recall</button>
+      <a class="fine" href="${esc(origin)}/sync/upload">Upload</a>
+      <a class="fine" href="${esc(origin)}/sync/pair">Re-pair</a>
+    </div>
+    <p class="fine" id="status"></p>
+  </div>
+
+  <div class="panel" id="results" hidden></div>
+</main>
+<script>
+${CLIENT_SCRIPT}
+const origin = ${JSON.stringify(origin)};
+const status = document.getElementById("status");
+const resultsEl = document.getElementById("results");
+
+async function decryptHit(hit, key) {
+  if (!hit || !hit.encrypted) return hit;
+  const iv = hit.iv || (hit.sync_meta && hit.sync_meta.iv);
+  const ciphertext = hit.ciphertext || null;
+  if (!iv || !ciphertext) return { ...hit, text: "[encrypted — missing iv/ciphertext]" };
+  try {
+    const text = await decryptAesGcm(ciphertext, iv, key);
+    return { ...hit, text, decrypted: true };
+  } catch {
+    return { ...hit, text: "[encrypted — decrypt failed]", decrypt_error: true };
+  }
+}
+
+document.getElementById("go").onclick = async () => {
+  status.textContent = "Searching…";
+  status.className = "fine";
+  resultsEl.hidden = true;
+  resultsEl.innerHTML = "";
+  try {
+    const session = sessionGet("sm_sync_session");
+    const csrf = sessionGet("sm_sync_csrf");
+    const key = loadKey();
+    if (!session || !csrf) throw new Error("Missing session — open /sync/pair first");
+    if (!key) throw new Error("Missing workspace key — pair this browser (reuse existing key)");
+    const query = document.getElementById("query").value.trim();
+    if (!query) throw new Error("Enter a query");
+    const res = await fetch(origin + "/v1/sync/search", {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-CSRF-Token": csrf,
+        "X-Sync-Session": session,
+      },
+      body: JSON.stringify({ query, limit: 5 }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    const hits = Array.isArray(data.results) ? data.results : [];
+    if (!hits.length) {
+      resultsEl.hidden = false;
+      resultsEl.innerHTML = "<p class='fine'>No matching passages.</p>";
+      status.textContent = "No hits.";
+      status.className = "fine";
+      return;
+    }
+    const decrypted = [];
+    for (const hit of hits) decrypted.push(await decryptHit(hit, key));
+    resultsEl.hidden = false;
+    resultsEl.innerHTML = "<h2 style='font-size:1.05rem;margin:0 0 .6rem'>Results</h2>" +
+      decrypted.map((hit) =>
+        "<div class='hit'><p>" + escapeHtml(hit.text) + "</p>" +
+        "<p class='meta'>Source: " + escapeHtml(hit.source || "") +
+        (hit.created_at ? " · " + escapeHtml(hit.created_at) : "") +
+        (hit.decrypted ? " · decrypted locally" : "") +
+        "</p></div>"
+      ).join("");
+    status.textContent = decrypted.length + " hit(s). Ciphertext never shown as plaintext from the server.";
     status.className = "fine ok";
   } catch (e) {
     status.textContent = e.message || String(e);

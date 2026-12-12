@@ -2,7 +2,9 @@
 
 Instinct (and similar) push **ciphertext + client embeddings** through a browser upload page. The server never receives plaintext passages on the sync path and does **not** call Bedrock Titan for sync ingest.
 
-**Existing MCP clients are unchanged.** Same `/mcp/<token>` URLs, Titan `remember`/`recall` for plaintext workspaces, and the pre-sync result shape. Sync is default-off and only activates after an explicit pairing for that workspace. A sync-schema migrate failure is logged and deferred — it must not take down MCP.
+**Existing MCP clients keep the same `/mcp/<token>` URLs.** After Instinct is paired onto the **same** workspace with MCP bridge escrow, `recall` returns decrypted Instinct rows alongside plaintext MCP notes (hybrid Titan + `sync-embed-v1` search). Sync is default-off until pairing. A sync-schema migrate failure is logged and deferred — it must not take down MCP.
+
+**MCP bridge residual:** the workspace key is escrowed server-side so ChatGPT/Claude/Cursor/Gemini/etc. can read Instinct ciphertext. At-rest rows stay encrypted; authorized recall can decrypt.
 
 Live Instinct / personal history is **blocked** until every gate in § Security pilot gates passes on synthetic data.
 
@@ -106,6 +108,8 @@ Also covered in `aws/lambda/memory/test/sync.test.mjs`: short/long messages, not
 | `POST /v1/sync/admin/readonly-token` | MCP write Bearer | Mint `can_write=false` MCP URL for reviewers |
 | `POST /v1/sync/pair` | Same-origin | Redeem code + key fingerprint → upload session + CSRF |
 | `POST /v1/sync` | Session + CSRF | Encrypted batch ingest (metadata receipt only) |
+| `GET /sync/recall` | Browser | On-demand recall page (decrypts locally) |
+| `POST /v1/sync/search` | Session + CSRF | Search paired workspace; returns ciphertext for local decrypt |
 
 **Human sign-off required** before connecting real Instinct or personal history. No production multi-tenant rollout in the pilot.
 

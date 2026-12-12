@@ -19,9 +19,10 @@ import {
 } from "@aws-sdk/client-secrets-manager";
 import { createSyncService } from "./sync-core.mjs";
 import { syncEmbedV1 } from "./sync-embed.mjs";
-import { syncPairPageHtml, syncUploadPageHtml } from "./sync-page.mjs";
+import { syncPairPageHtml, syncUploadPageHtml, syncRecallPageHtml } from "./sync-page.mjs";
 import { isSyncMemoryId } from "./sync-contract.mjs";
 import { MAX_BATCH_BYTES } from "./sync-contract.mjs";
+import { decryptAesGcm, keyFromBase64 } from "./sync-crypto.mjs";
 
 const DEDUPE_DEFAULT = 0.88;
 const RRF_K = 60;
@@ -79,7 +80,7 @@ function sessionCookieHeader(token, expiresIso) {
   return `sm_sync_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
 }
 
-function formatRecallRow(row, score) {
+function formatRecallRow(row, score, escrowKeyB64 = null) {
   const encrypted = row.encrypted === true || row.encrypted === "true" || isSyncMemoryId(row.id);
   let syncMeta = null;
   try {
@@ -91,14 +92,32 @@ function formatRecallRow(row, score) {
     syncMeta = null;
   }
   if (encrypted) {
+    const iv = syncMeta?.iv || null;
+    const ciphertext = row.text;
+    // MCP bridge: decrypt with escrowed workspace key so all MCP clients see plaintext.
+    if (escrowKeyB64 && iv && ciphertext) {
+      try {
+        const text = decryptAesGcm(ciphertext, iv, keyFromBase64(escrowKeyB64));
+        return {
+          id: row.id,
+          source: row.source,
+          sources: parseSources(row.sources_json, row.source),
+          text,
+          created_at: row.created_at,
+          score,
+        };
+      } catch {
+        /* fall through to ciphertext payload */
+      }
+    }
     return {
       id: row.id,
       source: row.source,
       sources: parseSources(row.sources_json, row.source),
       text: "[encrypted]",
       encrypted: true,
-      ciphertext: row.text,
-      iv: syncMeta?.iv || null,
+      ciphertext,
+      iv,
       sync_meta: syncMeta,
       created_at: row.created_at,
       score,
@@ -589,10 +608,11 @@ async function handleSearch(client, value) {
   const topK = Math.min(10, Math.max(1, Math.trunc(Number(limit)) || 5));
   const workspace = client.workspace;
 
-  // Existing MCP workspaces keep Titan embeddings until (and unless) sync is paired on.
+  // Unified workspace: Titan for plaintext MCP rows + sync-embed-v1 for Instinct ciphertext rows.
   const syncEnabled = await workspaceUsesSync(workspace);
-  const values = syncEnabled ? syncEmbedV1(query) : await embed(query);
   const useSyncCols = syncSchemaReady;
+  const titanValues = await embed(query);
+  const syncValues = syncEnabled ? syncEmbedV1(query) : null;
 
   const denseById = new Map();
   const putDense = (id, score, row) => {
@@ -620,7 +640,18 @@ async function handleSearch(client, value) {
     sync_meta: row.sync_meta,
   });
 
-  const lit = vectorLiteral(values);
+  const ingestDenseRows = (rows) => {
+    for (const row of rows) {
+      const slim = slimRow(row);
+      putDense(row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
+      if (!slim.encrypted) {
+        putLexical(row.id, lexicalBoost(query, row.source, row.text, row.sources_json), slim);
+      } else {
+        putLexical(row.id, lexicalBoost(query, row.source, "", row.sources_json), slim);
+      }
+    }
+  };
+
   const denseSql = useSyncCols
     ? `SELECT id, source, text, created_at::text AS created_at, sources_json::text AS sources_json,
             COALESCE(encrypted, FALSE) AS encrypted, sync_meta::text AS sync_meta,
@@ -635,19 +666,21 @@ async function handleSearch(client, value) {
        WHERE workspace = :ws AND embedding IS NOT NULL
        ORDER BY embedding <=> CAST(:emb AS vector)
        LIMIT :lim`;
-  const { rows: denseRows } = await sql(denseSql, [
+
+  const { rows: titanDense } = await sql(denseSql, [
     strParam("ws", workspace),
-    strParam("emb", lit),
+    strParam("emb", vectorLiteral(titanValues)),
     longParam("lim", RRF_POOL),
   ]);
-  for (const row of denseRows) {
-    const slim = slimRow(row);
-    putDense(row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
-    if (!slim.encrypted) {
-      putLexical(row.id, lexicalBoost(query, row.source, row.text, row.sources_json), slim);
-    } else {
-      putLexical(row.id, lexicalBoost(query, row.source, "", row.sources_json), slim);
-    }
+  ingestDenseRows(titanDense);
+
+  if (syncValues) {
+    const { rows: syncDense } = await sql(denseSql, [
+      strParam("ws", workspace),
+      strParam("emb", vectorLiteral(syncValues)),
+      longParam("lim", RRF_POOL),
+    ]);
+    ingestDenseRows(syncDense);
   }
 
   const recentSql = useSyncCols
@@ -666,9 +699,11 @@ async function handleSearch(client, value) {
        WHERE workspace = :ws
        ORDER BY created_at DESC
        LIMIT 200`;
+  // Score recent rows with the embed that matches each row type when possible.
+  const recentEmb = syncValues ? vectorLiteral(syncValues) : vectorLiteral(titanValues);
   const { rows: recent } = await sql(recentSql, [
     strParam("ws", workspace),
-    strParam("emb", lit),
+    strParam("emb", recentEmb),
   ]);
   for (const row of recent) {
     const slim = slimRow(row);
@@ -725,11 +760,20 @@ async function handleSearch(client, value) {
   const lexicalRanked = rankByScore([...lexicalById.values()]).slice(0, RRF_POOL);
   const hits = rrfFuse([denseRanked, lexicalRanked]).slice(0, topK);
   if (!hits.length) return [{ results: [] }, 200];
+  let escrowKeyB64 = null;
+  if (syncEnabled) {
+    try {
+      escrowKeyB64 = await getSyncService().getEscrowedKeyB64(workspace);
+    } catch {
+      escrowKeyB64 = null;
+    }
+  }
   const payload = {
-    results: hits.map(({ score, row }) => formatRecallRow(row, Math.round(score * 1e6) / 1e6)),
+    results: hits.map(({ score, row }) =>
+      formatRecallRow(row, Math.round(score * 1e6) / 1e6, escrowKeyB64),
+    ),
   };
-  // Only annotate embed_model when sync path is active; keep legacy payload otherwise.
-  if (syncEnabled) payload.embed_model = "sync-embed-v1";
+  if (syncEnabled) payload.embed_model = "hybrid:titan+sync-embed-v1";
   return [payload, 200];
 }
 
@@ -1156,11 +1200,42 @@ export async function handler(event) {
       body: syncUploadPageHtml(publicOrigin(event)),
     };
   }
+  if (pathname === "/sync/recall" && (method === "GET" || method === "HEAD")) {
+    return {
+      statusCode: 200,
+      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+      body: syncRecallPageHtml(publicOrigin(event)),
+    };
+  }
 
   const sync = getSyncService();
   const host = event.requestContext?.domainName || headers.host || headers.Host || "";
   const selfOrigin = host ? `https://${host}` : publicOrigin(event);
   const syncOriginOk = !origin || origin === selfOrigin || origin === publicOrigin(event);
+
+  async function requireSyncSession() {
+    if (!syncOriginOk) return { errorResponse: jsonResponse({ error: "Origin rejected" }, 403) };
+    const cookies = parseCookies(headers.cookie || headers.Cookie || "");
+    const sessionToken =
+      headers["x-sync-session"] ||
+      headers["X-Sync-Session"] ||
+      cookies.sm_sync_session ||
+      "";
+    const csrfToken = headers["x-csrf-token"] || headers["X-CSRF-Token"] || "";
+    const session = await sync.loadSession(sessionToken);
+    if (!session || session.revoked || session.expired) {
+      return {
+        errorResponse: jsonResponse(
+          { error: session?.revoked ? "Session revoked" : "Unauthorized" },
+          401,
+        ),
+      };
+    }
+    if (!sync.verifyCsrf(session, csrfToken)) {
+      return { errorResponse: jsonResponse({ error: "CSRF rejected" }, 403) };
+    }
+    return { session, sessionToken };
+  }
 
   if (pathname === "/v1/sync/pair") {
     if (method !== "POST") return jsonResponse({ error: "Use POST" }, 405);
@@ -1181,6 +1256,7 @@ export async function handler(event) {
         code: value.code,
         keyFingerprint: value.key_fingerprint,
         connectionId: value.connection_id,
+        keyB64: value.key_b64,
       });
       if (status >= 400) return jsonResponse(payload, status);
       return {
@@ -1274,6 +1350,48 @@ export async function handler(event) {
     }
   }
 
+  if (pathname === "/v1/sync/search") {
+    if (method === "OPTIONS") {
+      return {
+        statusCode: 204,
+        headers: {
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": syncOriginOk ? origin || selfOrigin : "",
+          "Access-Control-Allow-Methods": "POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type, Accept, X-CSRF-Token, X-Sync-Session",
+          "Access-Control-Allow-Credentials": "true",
+          Vary: "Origin",
+        },
+        body: "",
+      };
+    }
+    if (method !== "POST") return jsonResponse({ error: "Use POST" }, 405);
+    const gated = await requireSyncSession();
+    if (gated.errorResponse) return gated.errorResponse;
+    let value;
+    try {
+      const raw =
+        event.body && event.isBase64Encoded
+          ? Buffer.from(event.body, "base64").toString("utf8")
+          : event.body || "";
+      if (raw.length > 4000) return jsonResponse({ error: "Payload too large" }, 413);
+      value = JSON.parse(raw || "{}");
+    } catch {
+      return jsonResponse({ error: "Invalid JSON" }, 400);
+    }
+    try {
+      // Read-only search scoped to the paired sync workspace. Returns ciphertext for encrypted rows.
+      const [payload, status] = await handleSearch(
+        { workspace: gated.session.workspace, can_write: false },
+        { query: value.query, limit: value.limit },
+      );
+      return jsonResponse(payload, status);
+    } catch (err) {
+      console.error(err);
+      return jsonResponse({ error: "Recall temporarily unavailable" }, 503);
+    }
+  }
+
   if (pathname === "/v1/sync" || pathname === "/sync") {
     if (method === "OPTIONS") {
       return {
@@ -1290,22 +1408,8 @@ export async function handler(event) {
       };
     }
     if (method !== "POST") return jsonResponse({ error: "Use POST" }, 405);
-    if (!syncOriginOk) return jsonResponse({ error: "Origin rejected" }, 403);
-
-    const cookies = parseCookies(headers.cookie || headers.Cookie || "");
-    const sessionToken =
-      headers["x-sync-session"] ||
-      headers["X-Sync-Session"] ||
-      cookies.sm_sync_session ||
-      "";
-    const csrfToken = headers["x-csrf-token"] || headers["X-CSRF-Token"] || "";
-    const session = await sync.loadSession(sessionToken);
-    if (!session || session.revoked || session.expired) {
-      return jsonResponse({ error: session?.revoked ? "Session revoked" : "Unauthorized" }, 401);
-    }
-    if (!sync.verifyCsrf(session, csrfToken)) {
-      return jsonResponse({ error: "CSRF rejected" }, 403);
-    }
+    const gated = await requireSyncSession();
+    if (gated.errorResponse) return gated.errorResponse;
 
     let raw;
     try {
@@ -1326,7 +1430,7 @@ export async function handler(event) {
     // Never log raw / batch contents
     try {
       const [payload, status] = await sync.handleSyncUpload({
-        session,
+        session: gated.session,
         batch,
         rawBytes: raw.length,
         originAllowed: syncOriginOk,

@@ -124,8 +124,23 @@ function loadKey() {
 function saveKey(raw) {
   localStorage.setItem("sm_sync_workspace_key_b64", b64(raw));
 }
-function sessionGet(k) { return sessionStorage.getItem(k); }
-function sessionSet(k, v) { sessionStorage.setItem(k, v); }
+// Persist upload session across browser launches (Instinct opens fresh windows).
+// Prefer localStorage; migrate any older sessionStorage values once.
+function sessionGet(k) {
+  const fromLocal = localStorage.getItem(k);
+  if (fromLocal) return fromLocal;
+  const fromSession = sessionStorage.getItem(k);
+  if (fromSession) {
+    localStorage.setItem(k, fromSession);
+    sessionStorage.removeItem(k);
+    return fromSession;
+  }
+  return null;
+}
+function sessionSet(k, v) {
+  localStorage.setItem(k, v);
+  try { sessionStorage.removeItem(k); } catch (_) {}
+}
 `;
 
 export function syncPairPageHtml(origin) {

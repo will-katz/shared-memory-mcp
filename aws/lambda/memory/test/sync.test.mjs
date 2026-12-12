@@ -594,11 +594,12 @@ describe("section 4 synthetic coverage", () => {
 });
 
 describe("pilot gate checklist", () => {
-  it("documents residual limits and blocks live Instinct by policy", () => {
+  it("documents residual limits, live status, and escrow residual", () => {
     const doc = readFileSync(join(__dirname, "../../../docs/SYNC.md"), "utf8");
     assert.match(doc, /Residual limits/);
     assert.match(doc, /Security pilot gates/);
-    assert.match(doc, /blocked/i);
+    assert.match(doc, /\*\*Status:\*\* live/);
+    assert.match(doc, /escrowed workspace/);
     assert.match(doc, /AES-256-GCM/);
     assert.match(doc, /sync-embed-v1/);
     assert.match(doc, /does \*\*not\*\* call Bedrock Titan for sync ingest/);
@@ -608,5 +609,6 @@ describe("pilot gate checklist", () => {
     );
     assert.match(memoryDoc, /Residual risks/);
     assert.match(memoryDoc, /stolen upload session/i);
+    assert.match(memoryDoc, /live on `handoffs`/i);
   });
 });

@@ -80,35 +80,45 @@ function sessionCookieHeader(token, expiresIso) {
   return `sm_sync_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
 }
 
+function parseSyncMeta(raw) {
+  try {
+    return typeof raw === "string" ? JSON.parse(raw || "null") : raw || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Decrypt sync row text when escrow is present; empty string on failure (never throw). */
+function decryptSyncPlaintext(row, escrowKeyB64) {
+  if (!escrowKeyB64) return "";
+  const syncMeta = parseSyncMeta(row.sync_meta);
+  const iv = syncMeta?.iv;
+  const ciphertext = row.text;
+  if (!iv || !ciphertext || ciphertext === "[encrypted]") return "";
+  try {
+    return decryptAesGcm(ciphertext, iv, keyFromBase64(escrowKeyB64));
+  } catch {
+    return "";
+  }
+}
+
 function formatRecallRow(row, score, escrowKeyB64 = null) {
   const encrypted = row.encrypted === true || row.encrypted === "true" || isSyncMemoryId(row.id);
-  let syncMeta = null;
-  try {
-    syncMeta =
-      typeof row.sync_meta === "string"
-        ? JSON.parse(row.sync_meta || "null")
-        : row.sync_meta || null;
-  } catch {
-    syncMeta = null;
-  }
+  const syncMeta = parseSyncMeta(row.sync_meta);
   if (encrypted) {
     const iv = syncMeta?.iv || null;
     const ciphertext = row.text;
     // MCP bridge: decrypt with escrowed workspace key so all MCP clients see plaintext.
-    if (escrowKeyB64 && iv && ciphertext) {
-      try {
-        const text = decryptAesGcm(ciphertext, iv, keyFromBase64(escrowKeyB64));
-        return {
-          id: row.id,
-          source: row.source,
-          sources: parseSources(row.sources_json, row.source),
-          text,
-          created_at: row.created_at,
-          score,
-        };
-      } catch {
-        /* fall through to ciphertext payload */
-      }
+    const text = decryptSyncPlaintext(row, escrowKeyB64);
+    if (text) {
+      return {
+        id: row.id,
+        source: row.source,
+        sources: parseSources(row.sources_json, row.source),
+        text,
+        created_at: row.created_at,
+        score,
+      };
     }
     return {
       id: row.id,
@@ -228,6 +238,21 @@ function rrfFuse(lists, k = RRF_K) {
     });
   }
   return rankByScore([...fused.values()]);
+}
+
+/**
+ * When sync ANN found a real hit but RRF still returned only Titan rows, reserve one slot
+ * so Instinct is not invisible on natural queries against a large plaintext corpus.
+ */
+function ensureSyncCoverage(fused, syncRanked, topK, minSyncScore = 0.12) {
+  if (!syncRanked.length || topK < 1) return fused.slice(0, topK);
+  const out = fused.slice(0, topK);
+  if (out.some((h) => h.row?.encrypted)) return out;
+  const best = syncRanked.find((h) => Number(h.score) >= minSyncScore);
+  if (!best) return out;
+  const injected = { id: best.id, row: best.row, score: best.score };
+  if (out.length < topK) return [...out, injected];
+  return [...out.slice(0, topK - 1), injected];
 }
 
 async function sql(sqlText, parameters = []) {
@@ -614,6 +639,16 @@ async function handleSearch(client, value) {
   const titanValues = await embed(query);
   const syncValues = syncEnabled ? syncEmbedV1(query) : null;
 
+  // Escrow early so sync candidates can join lexical RRF with decrypted plaintext.
+  let escrowKeyB64 = null;
+  if (syncEnabled) {
+    try {
+      escrowKeyB64 = await getSyncService().getEscrowedKeyB64(workspace);
+    } catch {
+      escrowKeyB64 = null;
+    }
+  }
+
   // Separate dense maps so Titan cosine scores cannot crowd sync-embed hits out of RRF_POOL.
   const titanDenseById = new Map();
   const syncDenseById = new Map();
@@ -642,15 +677,18 @@ async function handleSearch(client, value) {
     sync_meta: row.sync_meta,
   });
 
+  const syncLexText = (row, slim) =>
+    slim.encrypted ? decryptSyncPlaintext(row, escrowKeyB64) : row.text;
+
   const ingestDenseRows = (rows, into) => {
     for (const row of rows) {
       const slim = slimRow(row);
       putIn(into, row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
-      if (!slim.encrypted) {
-        putLexical(row.id, lexicalBoost(query, row.source, row.text, row.sources_json), slim);
-      } else {
-        putLexical(row.id, lexicalBoost(query, row.source, "", row.sources_json), slim);
-      }
+      putLexical(
+        row.id,
+        lexicalBoost(query, row.source, syncLexText(row, slim), row.sources_json),
+        slim,
+      );
     }
   };
 
@@ -730,7 +768,11 @@ async function handleSearch(client, value) {
       for (const row of recentEnc) {
         const slim = slimRow(row);
         if (row.score != null) putIn(syncDenseById, row.id, Math.round(Number(row.score) * 1e6) / 1e6, slim);
-        putLexical(row.id, lexicalBoost(query, row.source, "", row.sources_json), slim);
+        putLexical(
+          row.id,
+          lexicalBoost(query, row.source, decryptSyncPlaintext(row, escrowKeyB64), row.sources_json),
+          slim,
+        );
       }
     }
   } else {
@@ -787,7 +829,7 @@ async function handleSearch(client, value) {
     const { rows } = await sql(rareSelect, [strParam("ws", workspace), ...likeParams]);
     for (const row of rows) {
       const slim = slimRow(row);
-      const lexText = slim.encrypted ? "" : row.text;
+      const lexText = slim.encrypted ? decryptSyncPlaintext(row, escrowKeyB64) : row.text;
       putLexical(row.id, lexicalBoost(query, row.source, lexText, row.sources_json) + 1, slim);
     }
   }
@@ -795,18 +837,11 @@ async function handleSearch(client, value) {
   const titanRanked = rankByScore([...titanDenseById.values()]).slice(0, RRF_POOL);
   const syncRanked = rankByScore([...syncDenseById.values()]).slice(0, RRF_POOL);
   const lexicalRanked = rankByScore([...lexicalById.values()]).slice(0, RRF_POOL);
-  const hits = rrfFuse(
+  const fused = rrfFuse(
     syncRanked.length ? [titanRanked, syncRanked, lexicalRanked] : [titanRanked, lexicalRanked],
-  ).slice(0, topK);
+  );
+  const hits = ensureSyncCoverage(fused, syncRanked, topK);
   if (!hits.length) return [{ results: [] }, 200];
-  let escrowKeyB64 = null;
-  if (syncEnabled) {
-    try {
-      escrowKeyB64 = await getSyncService().getEscrowedKeyB64(workspace);
-    } catch {
-      escrowKeyB64 = null;
-    }
-  }
   const payload = {
     results: hits.map(({ score, row }) =>
       formatRecallRow(row, Math.round(score * 1e6) / 1e6, escrowKeyB64),
